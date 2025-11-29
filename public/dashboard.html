@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8"/>
     <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-    <title>DrSell Dashboard</title>
+    <title>Dashboard - DrSell</title>
     <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700;900&amp;display=swap" rel="stylesheet"/>
     <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined" rel="stylesheet"/>
@@ -33,32 +33,15 @@
 </head>
 <body class="bg-background-light dark:bg-background-dark font-display">
 <div class="flex min-h-screen">
-    <!-- SideNavBar -->
+    <!-- Sidebar (shared layout) -->
     <aside class="flex w-64 flex-col bg-white dark:bg-[#111418] border-r border-gray-200 dark:border-gray-800 p-4">
         <div class="flex items-center gap-2 mb-8 cursor-pointer" onclick="window.location.href='/'">
             <span class="material-symbols-outlined text-primary text-3xl">store</span>
             <span class="text-2xl font-bold text-gray-900 dark:text-white">DrSell</span>
         </div>
-        <div class="flex flex-col gap-4 flex-1">
-            <div class="flex flex-col gap-2">
-                <a class="flex items-center gap-3 px-3 py-2 rounded-lg bg-primary/10 dark:bg-primary/20 text-primary" href="/dashboard">
-                    <span class="material-symbols-outlined">dashboard</span>
-                    <p class="text-sm font-medium" data-i18n="nav_dashboard">Dashboard</p>
-                </a>
-                <a class="flex items-center gap-3 px-3 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg" href="/shops">
-                    <span class="material-symbols-outlined">storefront</span>
-                    <p class="text-sm font-medium" data-i18n="nav_shops">Shops</p>
-                </a>
-                <a class="flex items-center gap-3 px-3 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg" href="/billing">
-                    <span class="material-symbols-outlined">credit_card</span>
-                    <p class="text-sm font-medium" data-i18n="nav_billing">Billing</p>
-                </a>
-                <a class="flex items-center gap-3 px-3 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg" href="/ai-assistant">
-                    <span class="material-symbols-outlined">smart_toy</span>
-                    <p class="text-sm font-medium" data-i18n="nav_ai_assistant">AI Assistant</p>
-                </a>
-            </div>
-        </div>
+        <nav class="flex flex-col gap-4 flex-1">
+            <div class="flex flex-col gap-2" id="nav-menu"></div>
+        </nav>
         <div class="flex gap-3 items-center border-t border-gray-200 dark:border-gray-800 pt-4">
             <div class="bg-center bg-no-repeat aspect-square bg-cover rounded-full size-10" style='background-image: url("media/dashboard-avatar.png");'></div>
             <div class="flex flex-col overflow-hidden">
@@ -165,14 +148,66 @@
     </div>
 </div>
 
+<script src="/js/session.js"></script>
+<script src="/js/i18n.js"></script>
+<script src="/js/navigation.js"></script>
 <script>
+    // --- Shared i18n translations ---
+    const dashboardTranslations = {
+        en: {
+            nav_dashboard: "Dashboard",
+            nav_shops: "Shops",
+            nav_billing: "Billing",
+            nav_ai_assistant: "AI Assistant",
+            logout_title: "Logout",
+            dashboard_title: "Dashboard",
+            add_new_shop: "Add New Shop",
+            credit_balance: "Credit Balance",
+            add_credits: "Add 1000 Credits (¥100)",
+            system_status: "System Status",
+            operational: "Operational",
+            view_system_health: "View System Health",
+            your_shops: "Your Shops",
+            loading_shops: "Loading shops...",
+            modal_create_title: "Create New Shop",
+            modal_shop_name: "Shop Name",
+            modal_admin_email: "Admin Email",
+            modal_admin_password: "Admin Password",
+            modal_cancel: "Cancel",
+            modal_create_button: "Create Shop"
+        },
+        zh: {
+            nav_dashboard: "仪表盘",
+            nav_shops: "店铺管理",
+            nav_billing: "计费中心",
+            nav_ai_assistant: "AI 助手",
+            logout_title: "登出",
+            dashboard_title: "仪表盘",
+            add_new_shop: "添加新店铺",
+            credit_balance: "点数余额",
+            add_credits: "充值 1000 点数 (¥100)",
+            system_status: "系统状态",
+            operational: "运行正常",
+            view_system_health: "查看系统健康状态",
+            your_shops: "您的店铺",
+            loading_shops: "加载店铺中...",
+            modal_create_title: "创建新店铺",
+            modal_shop_name: "店铺名称",
+            modal_admin_email: "管理员邮箱",
+            modal_admin_password: "管理员密码",
+            modal_cancel: "取消",
+            modal_create_button: "创建店铺"
+        }
+    };
+
+    i18n.registerTranslations(dashboardTranslations);
+
     // --- UI Helpers ---
     function toggleModal(modalId, show) {
         const modal = document.getElementById(modalId);
         const content = modal.querySelector('#modal-content');
         if (show) {
             modal.classList.remove('hidden');
-            // Small delay to allow display:block to apply before opacity transition
             setTimeout(() => {
                 modal.classList.remove('opacity-0', 'pointer-events-none');
                 content.classList.remove('scale-95');
@@ -191,48 +226,22 @@
     // --- Business Logic ---
     let currentUserCredits = 0;
 
-    async function ensureAuth() {
-        try {
-            const res = await fetch('/api/user');
-            const data = await res.json();
-            
-            if (!data.user) { 
-                // Test Mode: If auth fails, use mock data instead of redirecting
-                console.warn('Auth check failed. Enabling Test Mode with mock user.');
-                useMockUser();
-                return; 
-            }
-            
-            updateUserProfile(data.user);
-            fetchBilling();
-        } catch (e) {
-            console.warn('Auth API unavailable. Enabling Test Mode with mock user.', e);
-            useMockUser();
+    async function initPage() {
+        // Initialize session and navigation
+        const isLoggedIn = await session.init();
+        if (!isLoggedIn) return;
+
+        navigation.render('dashboard');
+        i18n.updateContent();
+
+        // Load page-specific data
+        fetchBilling();
+        loadShops();
+
+        // Set admin email in form
+        if (session.getUser()) {
+            document.getElementById('admin_email').value = session.getUser().email;
         }
-    }
-
-    function useMockUser() {
-        const mockUser = {
-            email: 'test@example.com'
-        };
-        updateUserProfile(mockUser);
-        
-        // Mock billing
-        document.getElementById('credit-balance').textContent = "1000 (Test Mode)";
-        currentUserCredits = 1000;
-        
-        // Add Test Mode Indicator
-        const header = document.querySelector('aside');
-        const badge = document.createElement('div');
-        badge.className = 'fixed bottom-4 left-4 bg-yellow-100 text-yellow-800 text-xs font-bold px-2 py-1 rounded border border-yellow-200 z-50';
-        badge.innerText = 'TEST MODE';
-        document.body.appendChild(badge);
-    }
-
-    function updateUserProfile(user) {
-        document.getElementById('user-email-display').textContent = user.email;
-        document.getElementById('user-name-display').textContent = user.email.split('@')[0];
-        document.getElementById('admin_email').value = user.email;
     }
 
     async function fetchBilling() {
@@ -600,9 +609,8 @@
         window.location.href = '/';
     }
 
-    // Initialize
-    ensureAuth();
-    loadShops();
+    // Initialize page
+    initPage();
 </script>
 </body>
 </html>

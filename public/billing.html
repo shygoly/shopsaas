@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8"/>
     <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-    <title>Credits &amp; Billing - DrSell</title>
+    <title>Billing - DrSell</title>
     <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700;900&amp;display=swap" rel="stylesheet"/>
     <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined" rel="stylesheet"/>
@@ -37,32 +37,15 @@
 </head>
 <body class="bg-background-light dark:bg-background-dark font-display">
 <div class="relative flex min-h-screen w-full">
-    <!-- SideNavBar (Simplified from Dashboard) -->
+    <!-- Sidebar (shared layout) -->
     <aside class="flex w-64 flex-col bg-white dark:bg-[#111418] border-r border-gray-200 dark:border-gray-800 p-4">
         <div class="flex items-center gap-2 mb-8 cursor-pointer" onclick="window.location.href='/'">
             <span class="material-symbols-outlined text-primary text-3xl">store</span>
             <span class="text-2xl font-bold text-gray-900 dark:text-white">DrSell</span>
         </div>
-        <div class="flex flex-col gap-4 flex-1">
-            <div class="flex flex-col gap-2">
-                <a class="flex items-center gap-3 px-3 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg" href="/dashboard">
-                    <span class="material-symbols-outlined">dashboard</span>
-                    <p class="text-sm font-medium" data-i18n="nav_dashboard">Dashboard</p>
-                </a>
-                <a class="flex items-center gap-3 px-3 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg" href="/shops">
-                    <span class="material-symbols-outlined">storefront</span>
-                    <p class="text-sm font-medium" data-i18n="nav_shops">Shops</p>
-                </a>
-                <a class="flex items-center gap-3 px-3 py-2 rounded-lg bg-primary/10 dark:bg-primary/20 text-primary" href="/billing">
-                    <span class="material-symbols-outlined">credit_card</span>
-                    <p class="text-sm font-medium" data-i18n="nav_billing">Billing</p>
-                </a>
-                <a class="flex items-center gap-3 px-3 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg" href="/ai-assistant">
-                    <span class="material-symbols-outlined">smart_toy</span>
-                    <p class="text-sm font-medium" data-i18n="nav_ai_assistant">AI Assistant</p>
-                </a>
-            </div>
-        </div>
+        <nav class="flex flex-col gap-4 flex-1">
+            <div class="flex flex-col gap-2" id="nav-menu"></div>
+        </nav>
         <div class="flex gap-3 items-center border-t border-gray-200 dark:border-gray-800 pt-4">
             <div class="bg-center bg-no-repeat aspect-square bg-cover rounded-full size-10" style='background-image: url("media/dashboard-avatar.png");'></div>
             <div class="flex flex-col overflow-hidden">
@@ -170,11 +153,12 @@
     </main>
 </div>
 
+<script src="/js/session.js"></script>
+<script src="/js/i18n.js"></script>
+<script src="/js/navigation.js"></script>
 <script>
-    // --- I18n Configuration ---
-    let currentLang = localStorage.getItem('preferredLang') || 'en';
-    
-    const translations = {
+    // --- Billing page i18n translations ---
+    const billingTranslations = {
         en: {
             nav_dashboard: "Dashboard",
             nav_shops: "Shops",
@@ -235,51 +219,34 @@
         }
     };
 
-    function toggleLanguage() {
-        currentLang = currentLang === 'en' ? 'zh' : 'en';
-        localStorage.setItem('preferredLang', currentLang);
-        updateContent();
+    i18n.registerTranslations(billingTranslations);
+
+    // --- Initialize page ---
+    async function initPage() {
+        const isLoggedIn = await session.init();
+        if (!isLoggedIn) return;
+
+        navigation.render('billing');
+        i18n.updateContent();
+        fetchBilling();
     }
 
-    function updateContent() {
+    // Called when language changes
+    window.onLanguageChange = function() {
         document.title = _t('billing_title') + " - DrSell";
-        document.getElementById('lang-label').textContent = currentLang === 'en' ? 'EN' : '中';
-        
-        document.querySelectorAll('[data-i18n]').forEach(el => {
-            const key = el.getAttribute('data-i18n');
-            if (translations[currentLang][key]) {
-                el.textContent = translations[currentLang][key];
-            }
-        });
-        
-        // Refresh table to update translated labels
-        const transactions = MOCK_DB.getTransactions();
-        renderTransactions(transactions);
-    }
-
-    function _t(key) {
-        return translations[currentLang][key] || key;
-    }
-
-    // --- State & Logic ---
-
-    async function ensureAuth() {
-        try {
-            const response = await fetch('/api/user');
-            if (!response.ok) {
-                window.location.href = '/login.html';
-                return;
-            }
-            const user = await response.json();
-            document.getElementById('user-email-display').textContent = user.email;
-            document.getElementById('user-name-display').textContent = user.name || user.email.split('@')[0];
-
-            fetchBilling();
-        } catch (error) {
-            console.error('Auth check failed:', error);
-            window.location.href = '/login.html';
+        const transactions = document.querySelectorAll('#transaction-list tr');
+        if (transactions.length > 0) {
+            const existingData = Array.from(transactions).map(tr => {
+                const cells = tr.querySelectorAll('td');
+                return {
+                    date: cells[0]?.textContent || '',
+                    type: cells[1]?.textContent || '',
+                    description: cells[2]?.textContent || '',
+                    amount: cells[3]?.textContent || ''
+                };
+            });
         }
-    }
+    };
 
     async function fetchBilling() {
         try {
@@ -362,10 +329,7 @@
     }
 
     // Init
-    (async function init() {
-        await ensureAuth(); // Load data
-        updateContent(); // Initial render of static text
-    })();
+    initPage();
 </script>
 </body>
 </html>
