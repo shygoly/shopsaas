@@ -14,7 +14,8 @@ import { fileURLToPath } from 'url';
 import { testConnection } from './db/index.js';
 import passport from './auth/config.js';
 import { sendMagicLink, verifyEmailToken } from './auth/email.js';
-import { db } from './db/index.js';
+import { db as productionDb } from './db/index.js';
+import { dbAdapter } from './db/adapter.js';
 import { users, shops, deployments, audit_logs, subscriptions, shop_secrets, credit_transactions } from './db/schema.js';
 import { eq, and, desc } from 'drizzle-orm';
 import { flyClient } from './services/fly.js';
@@ -23,6 +24,14 @@ import { deploymentMonitor } from './services/deployment-monitor.js';
 import { QueueManager, closeQueue } from './services/queue.js';
 import * as creditService from './services/credit.service.js';
 import * as chatbotIntegration from './services/chatbot-integration.service.js';
+import * as r2ConfigService from './services/r2-config.service.js';
+import * as compilerService from './services/compiler.service.js';
+import { setupDevTools } from './middleware/dev-tools.js';
+import { ensureDatabaseBootstrap } from './db/bootstrap.js';
+import multer from 'multer';
+
+// Use adapter for mock/production switching, fallback to Drizzle for operations
+const db = dbAdapter.isMockMode() ? dbAdapter.db : productionDb;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -55,6 +64,25 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(morgan('combined'));
 
+// File upload middleware (for themes/extensions)
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 50 * 1024 * 1024, // 50MB max
+  },
+  fileFilter: (req, file, cb) => {
+    // Only allow tar.gz files
+    if (file.mimetype === 'application/gzip' ||
+        file.mimetype === 'application/x-gzip' ||
+        file.originalname.endsWith('.tar.gz') ||
+        file.originalname.endsWith('.tgz')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only .tar.gz files are allowed'));
+    }
+  },
+});
+
 // Static files
 app.use(express.static('public'));
 
@@ -78,13 +106,9 @@ app.get('/ai-assistant', (_req, res) => {
   res.sendFile(path.join(__dirname, '../public/ai-assistant.html'));
 });
 
-// Session configuration
-const PgSession = pgSession(session);
-app.use(session({
-  store: new PgSession({
-    conString: process.env.DATABASE_URL,
-    tableName: 'session',
-  }),
+// Session configuration - use memory store for mock mode, PostgreSQL for production
+const isMockMode = process.env.MOCK_MODE === 'true' || !process.env.DATABASE_URL;
+const sessionConfig = {
   secret: process.env.SESSION_SECRET || 'your-secret-key-change-in-production',
   resave: false,
   saveUninitialized: false,
@@ -93,18 +117,39 @@ app.use(session({
     httpOnly: true,
     maxAge: 24 * 60 * 60 * 1000, // 24 hours
   },
-}));
+};
+
+if (!isMockMode && process.env.DATABASE_URL) {
+  // Use PostgreSQL session store for production
+  const PgSession = pgSession(session);
+  sessionConfig.store = new PgSession({
+    conString: process.env.DATABASE_URL,
+    tableName: 'session',
+  });
+}
+// Otherwise use default memory store (suitable for development/mock mode)
+
+app.use(session(sessionConfig));
 
 // Passport middleware
 app.use(passport.initialize());
 app.use(passport.session());
 
-// Test database connection
-await testConnection();
+// Setup development tools (only enabled in dev/mock mode)
+setupDevTools(app);
 
-// Ensure DB bootstrap (create missing tables/columns)
-import { ensureDatabaseBootstrap } from './db/bootstrap.js';
-ensureDatabaseBootstrap().catch((e) => console.error('DB bootstrap error:', e));
+// Test database connection (skip for mock mode)
+if (!isMockMode) {
+  await testConnection();
+} else {
+  console.log('[Database] Mock mode enabled - skipping connection test');
+  console.log('[Database] Using in-memory mock database with demo data');
+}
+
+// Ensure DB bootstrap (create missing tables/columns) - skip for mock mode
+if (!isMockMode) {
+  ensureDatabaseBootstrap().catch((e) => console.error('DB bootstrap error:', e));
+}
 
 // Utility functions
 function logAuditEvent(userId, action, resourceType, resourceId, details, req) {
@@ -1238,7 +1283,49 @@ app.post('/api/shops/:id/chatbot/enable', requireAuth, async (req, res) => {
       if (!envVarsInjected) {
         console.warn(`⚠️ Chatbot enabled but failed to inject env vars to ${shop.app_name}`);
       }
-      
+
+      // Step 3: Package and upload chatbot extension to R2
+      console.log(`📦 Packaging chatbot extension for shop ${shopId}...`);
+      const { packageChatbotExtension } = await import('./services/chatbot-extension-packager.js');
+      const { buffer, checksum, size } = await packageChatbotExtension();
+
+      console.log(`☁️ Uploading chatbot extension to R2 (${(size / 1024).toFixed(2)} KB)...`);
+      await r2ConfigService.uploadExtension(
+        shopId,
+        'chatbot',
+        buffer,
+        10,  // priority (lower = higher priority)
+        true // enabled
+      );
+
+      console.log(`✅ Chatbot extension uploaded to R2 with checksum: ${checksum}`);
+
+      // Step 4: Inject R2 config credentials to EverShop shop
+      const r2EnvVars = {
+        R2_CONFIG_BUCKET: process.env.R2_CONFIG_BUCKET || 'shopsaas-configs',
+        R2_CONFIG_ENDPOINT: process.env.R2_CONFIG_ENDPOINT,
+        R2_CONFIG_ACCESS_KEY_ID: process.env.R2_CONFIG_ACCESS_KEY_ID,
+        R2_CONFIG_SECRET_ACCESS_KEY: process.env.R2_CONFIG_SECRET_ACCESS_KEY,
+        R2_CONFIG_PREFIX: `shop-${shopId}`,
+      };
+
+      const FlyAPIClient = (await import('./services/fly.js')).default;
+      const flyClient = new FlyAPIClient();
+
+      console.log(`🔧 Injecting R2 config to ${shop.app_name}...`);
+      await flyClient.setSecrets(shop.app_name, r2EnvVars);
+      console.log(`✅ R2 config credentials injected`);
+
+      // Step 5: Restart shop to load extension
+      console.log(`🔄 Restarting shop ${shop.app_name} to load chatbot extension...`);
+      const restartResult = await flyClient.restartApp(shop.app_name);
+
+      if (restartResult.success) {
+        console.log(`✅ Shop restarted successfully`);
+      } else {
+        console.warn(`⚠️ Shop restart may have failed: ${restartResult.error || 'Unknown error'}`);
+      }
+
       // Update shop
       await db.update(shops)
         .set({ 
@@ -1260,7 +1347,31 @@ app.post('/api/shops/:id/chatbot/enable', requireAuth, async (req, res) => {
         status: 'active',
         expires_at: expiresAt,
       });
-      
+
+      // Step 6: Trigger initial data sync (non-blocking)
+      const shopUrl = shop.domain || `https://${shop.app_name}.fly.dev`;
+      console.log(`🔄 Triggering initial data sync for shop ${shopId}...`);
+
+      // Don't await - let it run in background
+      axios.post(
+        `${CHATBOT_BASE_URL}/api/evershop/sync/products`,
+        {
+          shopId: `shop-${shopId}`,
+          botId: chatbotData?.config?.botId,
+          shopUrl,
+          limit: 1000
+        },
+        {
+          headers: { 'x-shopsaas-secret': CHATBOT_SHARED_SECRET },
+          timeout: 30000
+        }
+      ).then(() => {
+        console.log(`✅ Initial product sync triggered for shop ${shopId}`);
+      }).catch((error) => {
+        console.error(`⚠️ Initial sync failed (non-fatal):`, error.message);
+        // Non-fatal - scheduled sync will catch up
+      });
+
       // Log audit event
       logAuditEvent(
         req.user.id,
@@ -1371,6 +1482,85 @@ app.post('/api/shops/:id/sso/issue', requireAuth, async (req, res) => {
   }
 });
 
+// Update chatbot configuration (two-way sync)
+app.patch('/api/shops/:id/chatbot/config', requireAuth, async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+    const userId = req.user.id;
+    const { widget_position, primary_color, welcome_message } = req.body;
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== userId) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    if (!shop.chatbot_enabled) {
+      return res.status(400).json({ error: 'Chatbot not enabled' });
+    }
+
+    try {
+      // Update chatbot-node
+      const ssoToken = await chatbotIntegration.issueSSOToken(shopId);
+      await axios.patch(
+        `${CHATBOT_BASE_URL}/api/admin/tenants/shop-${shopId}/config`,
+        { widget_position, primary_color, welcome_message },
+        {
+          headers: { 'Authorization': `Bearer ${ssoToken}` },
+          timeout: 5000
+        }
+      );
+
+      console.log(`✅ Config updated in chatbot-node for shop ${shopId}`);
+
+      // Sync to EverShop shop
+      const shopUrl = shop.domain || `https://${shop.app_name}.fly.dev`;
+      await axios.post(
+        `${shopUrl}/api/chatbot/config/sync`,
+        { widget_position, primary_color, welcome_message },
+        {
+          headers: { 'x-shopsaas-secret': CHATBOT_SHARED_SECRET },
+          timeout: 5000
+        }
+      );
+
+      console.log(`✅ Config synced to EverShop shop ${shopId}`);
+
+      // Log audit event
+      logAuditEvent(
+        userId,
+        'chatbot_config_updated',
+        'shop',
+        shopId.toString(),
+        { widget_position, primary_color, welcome_message },
+        req
+      );
+
+      res.json({
+        success: true,
+        message: 'Configuration updated successfully'
+      });
+
+    } catch (error) {
+      console.error('Config update error:', error);
+      res.status(500).json({
+        error: 'Failed to update configuration',
+        message: error.message
+      });
+    }
+
+  } catch (error) {
+    console.error('Chatbot config update error:', error);
+    res.status(500).json({ error: 'Request failed' });
+  }
+});
+
 // Get credit transactions
 app.get('/api/billing/transactions', requireAuth, async (req, res) => {
   try {
@@ -1389,6 +1579,420 @@ app.get('/api/billing/transactions', requireAuth, async (req, res) => {
 });
 
 // ===== End Chatbot Integration Routes =====
+
+// ===== Shop Customizations Routes (Themes/Extensions/Config) =====
+
+// Get shop customizations (themes, extensions, config)
+app.get('/api/shops/:id/customizations', requireAuth, async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    // Check if R2 config service is available
+    if (!r2ConfigService.isConfigured()) {
+      return res.json({
+        configured: false,
+        message: 'R2 configuration service not configured',
+        manifest: null,
+      });
+    }
+
+    const manifest = await r2ConfigService.getManifest(shopId);
+
+    res.json({
+      configured: true,
+      manifest,
+      themes: manifest.themes || [],
+      extensions: manifest.extensions || [],
+      config: manifest.config || null,
+    });
+  } catch (error) {
+    console.error('Get customizations error:', error);
+    res.status(500).json({ error: 'Failed to get customizations' });
+  }
+});
+
+// Upload theme
+app.post('/api/shops/:id/themes', requireAuth, upload.single('theme'), async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+    const { compile = 'true', enabled = 'true' } = req.body;
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({ error: 'No theme file uploaded' });
+    }
+
+    if (!r2ConfigService.isConfigured()) {
+      return res.status(503).json({ error: 'R2 configuration service not available' });
+    }
+
+    let outputBuffer = req.file.buffer;
+    let themeName;
+
+    // Compile if requested
+    if (compile === 'true') {
+      console.log(`[customizations] Compiling theme for shop ${shopId}...`);
+      const compileResult = await compilerService.compileTheme(req.file.buffer);
+      outputBuffer = compileResult.outputBuffer;
+      themeName = compileResult.name;
+      console.log(`[customizations] Theme compiled: ${themeName} (${compileResult.size} bytes)`);
+    } else {
+      // Validate pre-compiled package
+      const validation = await compilerService.validateCompiledPackage(req.file.buffer, 'theme');
+      themeName = validation.name;
+    }
+
+    // Upload to R2
+    const result = await r2ConfigService.uploadTheme(
+      shopId,
+      themeName,
+      outputBuffer,
+      enabled === 'true'
+    );
+
+    // Log audit event
+    logAuditEvent(
+      req.user.id,
+      'theme_uploaded',
+      'shop',
+      shopId.toString(),
+      { theme_name: themeName, compiled: compile === 'true', size: outputBuffer.length },
+      req
+    );
+
+    res.json({
+      success: true,
+      theme: result,
+      message: `Theme "${themeName}" uploaded successfully`,
+    });
+  } catch (error) {
+    console.error('Upload theme error:', error);
+    res.status(500).json({ error: 'Failed to upload theme', message: error.message });
+  }
+});
+
+// Delete theme
+app.delete('/api/shops/:id/themes/:themeName', requireAuth, async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+    const { themeName } = req.params;
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    if (!r2ConfigService.isConfigured()) {
+      return res.status(503).json({ error: 'R2 configuration service not available' });
+    }
+
+    await r2ConfigService.deleteTheme(shopId, themeName);
+
+    logAuditEvent(
+      req.user.id,
+      'theme_deleted',
+      'shop',
+      shopId.toString(),
+      { theme_name: themeName },
+      req
+    );
+
+    res.json({ success: true, message: `Theme "${themeName}" deleted` });
+  } catch (error) {
+    console.error('Delete theme error:', error);
+    res.status(500).json({ error: 'Failed to delete theme', message: error.message });
+  }
+});
+
+// Enable/disable theme
+app.patch('/api/shops/:id/themes/:themeName', requireAuth, async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+    const { themeName } = req.params;
+    const { enabled } = req.body;
+
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ error: 'enabled must be a boolean' });
+    }
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    const theme = await r2ConfigService.setThemeEnabled(shopId, themeName, enabled);
+
+    res.json({ success: true, theme });
+  } catch (error) {
+    console.error('Update theme error:', error);
+    res.status(500).json({ error: 'Failed to update theme', message: error.message });
+  }
+});
+
+// Upload extension
+app.post('/api/shops/:id/extensions', requireAuth, upload.single('extension'), async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+    const { compile = 'true', enabled = 'true', priority = '100' } = req.body;
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({ error: 'No extension file uploaded' });
+    }
+
+    if (!r2ConfigService.isConfigured()) {
+      return res.status(503).json({ error: 'R2 configuration service not available' });
+    }
+
+    let outputBuffer = req.file.buffer;
+    let extensionName;
+
+    // Compile if requested
+    if (compile === 'true') {
+      console.log(`[customizations] Compiling extension for shop ${shopId}...`);
+      const compileResult = await compilerService.compileExtension(req.file.buffer);
+      outputBuffer = compileResult.outputBuffer;
+      extensionName = compileResult.name;
+      console.log(`[customizations] Extension compiled: ${extensionName} (${compileResult.size} bytes)`);
+    } else {
+      // Validate pre-compiled package
+      const validation = await compilerService.validateCompiledPackage(req.file.buffer, 'extension');
+      extensionName = validation.name;
+    }
+
+    // Upload to R2
+    const result = await r2ConfigService.uploadExtension(
+      shopId,
+      extensionName,
+      outputBuffer,
+      parseInt(priority, 10),
+      enabled === 'true'
+    );
+
+    logAuditEvent(
+      req.user.id,
+      'extension_uploaded',
+      'shop',
+      shopId.toString(),
+      { extension_name: extensionName, compiled: compile === 'true', priority, size: outputBuffer.length },
+      req
+    );
+
+    res.json({
+      success: true,
+      extension: result,
+      message: `Extension "${extensionName}" uploaded successfully`,
+    });
+  } catch (error) {
+    console.error('Upload extension error:', error);
+    res.status(500).json({ error: 'Failed to upload extension', message: error.message });
+  }
+});
+
+// Delete extension
+app.delete('/api/shops/:id/extensions/:extensionName', requireAuth, async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+    const { extensionName } = req.params;
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    if (!r2ConfigService.isConfigured()) {
+      return res.status(503).json({ error: 'R2 configuration service not available' });
+    }
+
+    await r2ConfigService.deleteExtension(shopId, extensionName);
+
+    logAuditEvent(
+      req.user.id,
+      'extension_deleted',
+      'shop',
+      shopId.toString(),
+      { extension_name: extensionName },
+      req
+    );
+
+    res.json({ success: true, message: `Extension "${extensionName}" deleted` });
+  } catch (error) {
+    console.error('Delete extension error:', error);
+    res.status(500).json({ error: 'Failed to delete extension', message: error.message });
+  }
+});
+
+// Enable/disable extension
+app.patch('/api/shops/:id/extensions/:extensionName', requireAuth, async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+    const { extensionName } = req.params;
+    const { enabled } = req.body;
+
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ error: 'enabled must be a boolean' });
+    }
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    const extension = await r2ConfigService.setExtensionEnabled(shopId, extensionName, enabled);
+
+    res.json({ success: true, extension });
+  } catch (error) {
+    console.error('Update extension error:', error);
+    res.status(500).json({ error: 'Failed to update extension', message: error.message });
+  }
+});
+
+// Update shop custom config
+app.put('/api/shops/:id/config', requireAuth, async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+    const { config } = req.body;
+
+    if (!config || typeof config !== 'object') {
+      return res.status(400).json({ error: 'config must be an object' });
+    }
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    if (!r2ConfigService.isConfigured()) {
+      return res.status(503).json({ error: 'R2 configuration service not available' });
+    }
+
+    await r2ConfigService.uploadConfig(shopId, config);
+
+    logAuditEvent(
+      req.user.id,
+      'config_updated',
+      'shop',
+      shopId.toString(),
+      { config_keys: Object.keys(config) },
+      req
+    );
+
+    res.json({ success: true, message: 'Configuration updated' });
+  } catch (error) {
+    console.error('Update config error:', error);
+    res.status(500).json({ error: 'Failed to update config', message: error.message });
+  }
+});
+
+// Restart shop to apply customizations
+app.post('/api/shops/:id/restart', requireAuth, async (req, res) => {
+  try {
+    const shopId = parseInt(req.params.id, 10);
+
+    // Verify ownership
+    const shopResult = await db.select().from(shops).where(eq(shops.id, shopId)).limit(1);
+    const shop = shopResult[0];
+
+    if (!shop) {
+      return res.status(404).json({ error: 'Shop not found' });
+    }
+
+    if (shop.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    // Restart the Fly.io app
+    const result = await flyClient.restartApp(shop.app_name);
+
+    logAuditEvent(
+      req.user.id,
+      'shop_restarted',
+      'shop',
+      shopId.toString(),
+      { app_name: shop.app_name, reason: 'apply_customizations' },
+      req
+    );
+
+    res.json({
+      success: true,
+      message: `Shop "${shop.shop_name}" is restarting to apply customizations`,
+    });
+  } catch (error) {
+    console.error('Restart shop error:', error);
+    res.status(500).json({ error: 'Failed to restart shop', message: error.message });
+  }
+});
+
+// ===== End Shop Customizations Routes =====
 
 const server = app.listen(port, '0.0.0.0', () => {
   console.log(`shopsaas listening on ${port}`);
