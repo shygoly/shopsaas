@@ -4,7 +4,7 @@ import { db } from '../db/index.js';
 import { shops, deployments } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 import { flyClient } from './fly.js';
-import { injectBaselineEnvVars } from './evershop-provision.service.js';
+import { injectBaselineEnvVars, initializeR2Config } from './evershop-provision.service.js';
 import { deploymentMonitor } from './deployment-monitor.js';
 
 // Redis connection with error handling
@@ -82,12 +82,31 @@ class ShopCreationProcessor {
       // Update job progress
       await job.updateProgress(10);
 
+      const shopId = job.data?.shopData?.shop_id;
+
+      // Step 0: Initialize R2 config for the shop
+      let r2ConfigPrefix = null;
+      try {
+        r2ConfigPrefix = await initializeR2Config(shopId);
+        if (r2ConfigPrefix) {
+          // Update shop with R2 config prefix
+          await db.update(shops)
+            .set({ r2_config_prefix: r2ConfigPrefix, updated_at: new Date() })
+            .where(eq(shops.id, shopId));
+          console.log(`✅ R2 config initialized for shop ${shopId}: ${r2ConfigPrefix}`);
+        }
+      } catch (e) {
+        console.warn(`⚠️ Failed to initialize R2 config for ${app_name}: ${e.message}`);
+        // Continue without R2 config - not critical
+      }
+
       // Step 1: Inject baseline environment variables so the app can boot
       try {
         const baseline = await injectBaselineEnvVars(app_name, {
           customDomain: null,
-          shopId: job.data?.shopData?.shop_id,
+          shopId: shopId,
           s3: { enable: true },
+          r2Config: { enable: !!r2ConfigPrefix },
         });
         console.log(`✅ Baseline env injected for ${app_name}:`, baseline.envKeys.join(','));
       } catch (e) {
@@ -96,8 +115,10 @@ class ShopCreationProcessor {
 
       // Step 2: Trigger GitHub Workflow to deploy shop
       console.log(`🚀 Triggering GitHub Workflow for shop deployment: ${app_name}`);
-      
-      const image = process.env.EVERSHOP_IMAGE || 'registry.fly.io/evershop-fly:deployment-01KB443273PJVSTHG1X6DJ4GE1';
+
+      // Note: image is now managed in the workflow default parameter for easier updates
+      // To override, set EVERSHOP_IMAGE environment variable (optional)
+      const image = process.env.EVERSHOP_IMAGE || '';
       const callbackUrl = `${process.env.BASE_URL || 'https://shopsaas.fly.dev'}/api/webhooks/deployment`;
       
       const { githubClient } = await import('./github.js');
