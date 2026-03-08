@@ -6,6 +6,10 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
+    "dev:mock": "MOCK_MODE=true npm run dev",
+    "dev:reset": "curl -s -X POST http://localhost:3000/api/dev/reset-mock | jq .",
+    "dev:stats": "curl -s http://localhost:3000/api/dev/stats | jq .",
+    "dev:users": "curl -s http://localhost:3000/api/dev/users | jq .",
     "db:generate": "drizzle-kit generate:pg",
     "db:push": "drizzle-kit push:pg",
     "db:migrate": "drizzle-kit migrate",
@@ -14,6 +18,7 @@
     "test:e2e:ui": "playwright test --ui"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.450.0",
     "axios": "^1.7.4",
     "bcrypt": "^6.0.0",
     "bcryptjs": "^2.4.3",
@@ -29,6 +34,7 @@
     "ioredis": "^5.3.2",
     "jsonwebtoken": "^9.0.2",
     "morgan": "^1.10.0",
+    "multer": "^1.4.5-lts.1",
     "nodemailer": "^6.9.7",
     "passport": "^0.7.0",
     "passport-github2": "^0.1.12",
@@ -36,6 +42,7 @@
     "pg": "^8.11.3",
     "playwright": "^1.56.1",
     "slugify": "^1.6.6",
+    "tar": "^6.2.1",
     "uuid": "^9.0.1"
   },
   "devDependencies": {
